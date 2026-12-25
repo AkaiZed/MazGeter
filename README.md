@@ -19,8 +19,8 @@ Get it from the **[Releases page](https://github.com/AkaiZed/MazGeter/releases/l
 
 | File | Choose it for |
 | --- | --- |
-| `MazGeter-Setup-1.1.0.exe` | A normal install with shortcuts and an uninstaller |
-| `MazGeter-1.1.0-win.zip` | A portable copy you extract and run |
+| `MazGeter-Setup-1.1.1.exe` | A normal install with shortcuts and an uninstaller |
+| `MazGeter-1.1.1-win.zip` | A portable copy you extract and run |
 
 ### Features
 
@@ -84,8 +84,8 @@ Tải tại **[trang Releases](https://github.com/AkaiZed/MazGeter/releases/late
 
 | File | Dùng khi |
 | --- | --- |
-| `MazGeter-Setup-1.1.0.exe` | Muốn cài đặt, có shortcut và trình gỡ cài đặt |
-| `MazGeter-1.1.0-win.zip` | Muốn giải nén và chạy ngay |
+| `MazGeter-Setup-1.1.1.exe` | Muốn cài đặt, có shortcut và trình gỡ cài đặt |
+| `MazGeter-1.1.1-win.zip` | Muốn giải nén và chạy ngay |
 
 ### Tính năng
 

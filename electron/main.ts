@@ -31,39 +31,32 @@ if (process.platform === 'win32') {
   app.setAppUserModelId('com.akaized.mazgeter');
 }
 
-// Single Instance with Auto-Replace: launching a new instance closes the old one and starts fresh
-let gotTheLock = app.requestSingleInstanceLock();
-
-async function acquireLockWithReplace(): Promise<boolean> {
-  if (gotTheLock) return true;
-  // Wait briefly for the previous instance's 'second-instance' handler to quit
-  for (let i = 0; i < 15; i++) {
-    await new Promise((r) => setTimeout(r, 150));
-    if (app.requestSingleInstanceLock()) {
-      gotTheLock = true;
-      return true;
-    }
-  }
-  return false;
-}
+// Chỉ một phiên chạy. Bản mở sau báo cho bản đang chạy hiện cửa sổ rồi thoát ngay.
+const isFirstInstance = app.requestSingleInstanceLock();
 
 const store = new AppStore();
-const aria2 = new Aria2Engine();
-const media = new MediaEngine();
+const aria2 = new Aria2Engine(app.getPath('userData'));
+const media = new MediaEngine({
+  getSettings: () => store.getSettings(),
+  savePending: (pending) => store.setPendingMedia(pending),
+  onUpdate: () => void broadcastTasks(),
+  onComplete: (task) => {
+    store.upsertMediaHistory(task);
+    void broadcastTasks();
+  },
+});
+
+function showMainWindow() {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  if (mainWindow.isMinimized()) mainWindow.restore();
+  mainWindow.show();
+  mainWindow.focus();
+}
 
 async function broadcastTasks() {
-  if (!mainWindow || mainWindow.isDestroyed()) return;
   const ariaTasks = await aria2.getAllTasks();
-  const activeMedia = media.getActiveTasks();
-  const historyMedia = store.getMediaHistory();
-
-  // Merge without duplicating active media ids
-  const activeIds = new Set(activeMedia.map((t) => t.id));
-  const merged: DownloadTask[] = [
-    ...activeMedia,
-    ...ariaTasks,
-    ...historyMedia.filter((h) => !activeIds.has(h.id)),
-  ];
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  const merged: DownloadTask[] = [...media.getTasks(), ...ariaTasks, ...store.getMediaHistory()];
 
   const stats: GlobalStats = {
     downloadSpeed: merged.reduce((acc, t) => acc + (t.status === 'active' ? t.downloadSpeed : 0), 0),
@@ -73,7 +66,7 @@ async function broadcastTasks() {
     stoppedCount: merged.filter((t) => t.status === 'complete' || t.status === 'error').length,
   };
 
-  mainWindow.webContents.send('tasks:update', { tasks: merged, stats });
+  mainWindow.webContents.send('tasks:update', { tasks: merged, stats, aria2: aria2.getStatus() });
 }
 
 function resolveAppIcon(): Electron.NativeImage | undefined {
@@ -148,6 +141,7 @@ function registerIpc() {
   ipcMain.handle('settings:update', async (_e, partial: Partial<AppSettings>) => {
     const next = store.updateSettings(partial);
     await aria2.applySettings(next);
+    media.schedule();
     return next;
   });
   ipcMain.handle('binaries:status', () => getBinaryStatus());
@@ -182,21 +176,11 @@ function registerIpc() {
   });
 
   // Add tasks
-  ipcMain.handle('task:addMedia', async (_e, payload: AddMediaTaskPayload) => {
-    const settings = store.getSettings();
-    const task = media.startDownload(
-      payload,
-      settings.downloadDir,
-      () => {
-        broadcastTasks();
-      },
-      (completedTask) => {
-        store.upsertMediaHistory(completedTask);
-        broadcastTasks();
-      }
-    );
+  ipcMain.handle('task:addMedia', (_e, payload: AddMediaTaskPayload) => media.addTask(payload));
+
+  ipcMain.handle('aria2:restart', async () => {
+    await aria2.start(store.getSettings());
     await broadcastTasks();
-    return task;
   });
 
   ipcMain.handle('task:addAria2', async (_e, payload: AddAria2TaskPayload) => {
@@ -218,7 +202,7 @@ function registerIpc() {
     if (engine === 'aria2') {
       await aria2.pause(id);
     } else {
-      media.cancelTask(id);
+      await media.pauseTask(id);
     }
     await broadcastTasks();
   });
@@ -226,6 +210,8 @@ function registerIpc() {
   ipcMain.handle('task:resume', async (_e, id: string, engine: 'aria2' | 'yt-dlp') => {
     if (engine === 'aria2') {
       await aria2.resume(id);
+    } else {
+      media.resumeTask(id);
     }
     await broadcastTasks();
   });
@@ -234,7 +220,7 @@ function registerIpc() {
     if (engine === 'aria2') {
       await aria2.remove(id);
     } else {
-      media.cancelTask(id);
+      await media.cancelTask(id);
       store.removeMediaHistory(id);
     }
     await broadcastTasks();
@@ -273,53 +259,57 @@ function registerIpc() {
 
   // FFmpeg local media tools
   ipcMain.handle('tools:run', async (_e, payload: MediaToolPayload) => {
-    const settings = store.getSettings();
-    return media.runFfmpegTool(payload, settings.downloadDir, (progress) => {
+    return media.runFfmpegTool(payload, (progress) => {
       mainWindow?.webContents.send('tools:progress', progress);
     });
   });
+  ipcMain.handle('tools:probe', (_e, filePath: string) => media.probeDuration(filePath));
 }
 
-app.on('second-instance', () => {
-  // Automatically close the running instance so the newly launched build takes over cleanly
+let cleanedUp = false;
+
+async function cleanUp() {
   if (pollTimer) clearInterval(pollTimer);
-  media.stopAll();
-  aria2.stop();
+  await Promise.allSettled([media.stopAll(), aria2.stop()]);
+}
+
+if (!isFirstInstance) {
   app.exit(0);
-});
+} else {
+  app.on('second-instance', showMainWindow);
 
-app.whenReady().then(async () => {
-  const locked = await acquireLockWithReplace();
-  if (!locked) {
-    app.quit();
-    return;
-  }
+  app.whenReady().then(async () => {
+    // Allow Web Audio API GainNode (0-200% volume boost) on remote media preview streams
+    session.defaultSession.webRequest.onHeadersReceived((details, callback) => {
+      const headers = { ...(details.responseHeaders || {}) };
+      const hasAcao = Object.keys(headers).some((k) => k.toLowerCase() === 'access-control-allow-origin');
+      if (!hasAcao && details.url.startsWith('http') && !details.url.startsWith('http://127.0.0.1')) {
+        headers['Access-Control-Allow-Origin'] = ['*'];
+      }
+      callback({ responseHeaders: headers });
+    });
 
-  // Allow Web Audio API GainNode (0-200% volume boost) on remote media preview streams
-  session.defaultSession.webRequest.onHeadersReceived((details, callback) => {
-    const headers = { ...(details.responseHeaders || {}) };
-    const hasAcao = Object.keys(headers).some((k) => k.toLowerCase() === 'access-control-allow-origin');
-    if (!hasAcao && details.url.startsWith('http') && !details.url.startsWith('http://127.0.0.1')) {
-      headers['Access-Control-Allow-Origin'] = ['*'];
-    }
-    callback({ responseHeaders: headers });
+    media.restore(store.getPendingMedia());
+    registerIpc();
+    createWindow();
+    // Không chờ aria2: nếu lõi này lỗi thì cửa sổ vẫn mở và hiện lý do
+    void aria2.start(store.getSettings()).then(broadcastTasks);
+
+    pollTimer = setInterval(() => {
+      broadcastTasks().catch(() => {});
+    }, 1000);
   });
 
-  registerIpc();
-  await aria2.start(store.getSettings());
-  createWindow();
+  app.on('before-quit', (event) => {
+    if (cleanedUp) return;
+    event.preventDefault();
+    void cleanUp().finally(() => {
+      cleanedUp = true;
+      app.quit();
+    });
+  });
 
-  pollTimer = setInterval(() => {
-    broadcastTasks().catch(() => {});
-  }, 1000);
-});
-
-app.on('before-quit', () => {
-  if (pollTimer) clearInterval(pollTimer);
-  media.stopAll();
-  aria2.stop();
-});
-
-app.on('window-all-closed', () => {
-  app.quit();
-});
+  app.on('window-all-closed', () => {
+    app.quit();
+  });
+}

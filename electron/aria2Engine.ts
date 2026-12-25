@@ -1,9 +1,18 @@
 import { ChildProcess, spawn } from 'child_process';
+import { randomBytes } from 'crypto';
 import fs from 'fs';
+import net from 'net';
 import path from 'path';
-import { app } from 'electron';
 import { resolveBinary } from './binResolver';
-import { AddAria2TaskPayload, AppSettings, DownloadTask, TaskStatus } from './types';
+import { buildAria2Args, clampThreads } from './lib/aria2Args';
+import { killTree } from './lib/processUtils';
+import {
+  AddAria2TaskPayload,
+  AppSettings,
+  DownloadTask,
+  EngineStatus,
+  TaskStatus,
+} from './types';
 
 interface Aria2RpcResponse<T = unknown> {
   id: string;
@@ -31,102 +40,149 @@ interface Aria2RawTask {
   }>;
 }
 
+async function findFreePort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const server = net.createServer();
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      const { port } = server.address() as net.AddressInfo;
+      server.close(() => resolve(port));
+    });
+  });
+}
+
 export class Aria2Engine {
   private proc: ChildProcess | null = null;
-  private rpcPort = 16808;
-  private rpcSecret = 'mazgeter-rpc-secret';
+  // Cổng và mật khẩu đổi mỗi lần chạy, để trang web hay chương trình khác không đoán được
+  private rpcPort = 0;
+  private rpcSecret = '';
   private ready = false;
+  private stopped = false;
+  private starting: Promise<boolean> | null = null;
+  private lastError: string | null = null;
+  private userDataDir: string;
   private sessionFile: string;
 
-  constructor() {
-    this.sessionFile = path.join(app.getPath('userData'), 'aria2.session');
+  constructor(userDataDir: string) {
+    this.userDataDir = userDataDir;
+    this.sessionFile = path.join(userDataDir, 'aria2.session');
   }
 
-  async start(settings: AppSettings): Promise<boolean> {
+  start(settings: AppSettings): Promise<boolean> {
+    if (this.ready) return Promise.resolve(true);
+    this.starting ??= this.startWithRetry(settings).finally(() => {
+      this.starting = null;
+    });
+    return this.starting;
+  }
+
+  private async startWithRetry(settings: AppSettings): Promise<boolean> {
     const aria2Path = resolveBinary('aria2c.exe');
     if (!aria2Path) {
-      console.warn('[Aria2Engine] aria2c.exe not found');
+      this.lastError = 'Không tìm thấy aria2c.exe.';
       return false;
     }
-
     try {
-      if (!fs.existsSync(this.sessionFile)) {
-        fs.writeFileSync(this.sessionFile, '', 'utf8');
+      fs.mkdirSync(this.userDataDir, { recursive: true });
+      if (!fs.existsSync(this.sessionFile)) fs.writeFileSync(this.sessionFile, '', 'utf8');
+      // Cổng có thể bị chương trình khác chiếm ngay sau khi chọn, nên thử lại vài lần
+      for (let attempt = 0; attempt < 3 && !this.stopped; attempt++) {
+        if (await this.launch(aria2Path, settings)) {
+          this.lastError = null;
+          return true;
+        }
       }
-    } catch {
-      // ignore
+    } catch (err) {
+      this.lastError = err instanceof Error ? err.message : String(err);
     }
-
-    const args = [
-      '--enable-rpc=true',
-      '--rpc-listen-all=false',
-      `--rpc-listen-port=${this.rpcPort}`,
-      `--rpc-secret=${this.rpcSecret}`,
-      '--rpc-allow-origin-all=true',
-      `--dir=${settings.downloadDir}`,
-      `--max-concurrent-downloads=${settings.maxConcurrentDownloads}`,
-      `--split=${settings.aria2Split}`,
-      `--max-connection-per-server=${settings.maxConnectionPerServer}`,
-      '--min-split-size=1M',
-      '--continue=true',
-      '--auto-file-renaming=true',
-      '--allow-overwrite=false',
-      `--save-session=${this.sessionFile}`,
-      `--input-file=${this.sessionFile}`,
-      '--save-session-interval=30',
-      '--bt-enable-lpd=true',
-      '--enable-dht=true',
-      '--enable-peer-exchange=true',
-      '--seed-time=0',
-      '--quiet=true',
-    ];
-
-    if (settings.speedLimitKbps > 0) {
-      args.push(`--max-overall-download-limit=${settings.speedLimitKbps}K`);
-    }
-
-    this.proc = spawn(aria2Path, args, {
-      windowsHide: true,
-      stdio: 'ignore',
-    });
-
-    this.proc.on('exit', (code) => {
-      console.log('[Aria2Engine] exited with code', code);
-      this.ready = false;
-      this.proc = null;
-    });
-
-    // Wait up to 4s for RPC to come online
-    for (let i = 0; i < 20; i++) {
-      try {
-        await this.rpc('aria2.getVersion');
-        this.ready = true;
-        return true;
-      } catch {
-        await new Promise((r) => setTimeout(r, 200));
-      }
-    }
+    console.error('[Aria2Engine] start failed:', this.lastError);
     return false;
   }
 
-  stop() {
-    if (this.ready) {
-      this.rpc('aria2.saveSession').catch(() => {});
-      this.rpc('aria2.shutdown').catch(() => {});
-    }
-    if (this.proc) {
-      try {
-        this.proc.kill();
-      } catch {
-        // ignore
-      }
+  private async launch(aria2Path: string, settings: AppSettings): Promise<boolean> {
+    this.rpcPort = await findFreePort();
+    this.rpcSecret = randomBytes(32).toString('hex');
+    const confPath = path.join(this.userDataDir, `aria2-${randomBytes(6).toString('hex')}.conf`);
+    fs.writeFileSync(confPath, `rpc-secret=${this.rpcSecret}\n`, { encoding: 'utf8', mode: 0o600 });
+
+    let output = '';
+    let exited = false;
+    const proc = spawn(
+      aria2Path,
+      buildAria2Args({ port: this.rpcPort, confPath, sessionFile: this.sessionFile, settings }),
+      { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] }
+    );
+    const collect = (chunk: Buffer) => {
+      if (output.length < 8000) output += chunk.toString();
+    };
+    proc.stdout.on('data', collect);
+    proc.stderr.on('data', collect);
+    proc.on('error', (err) => {
+      exited = true;
+      output += err.message;
+    });
+    proc.on('exit', (code) => {
+      exited = true;
+      if (this.proc !== proc) return;
+      if (this.ready) this.lastError = `aria2c dừng đột ngột (mã ${code}).`;
+      this.ready = false;
       this.proc = null;
+    });
+    this.proc = proc;
+
+    try {
+      for (let i = 0; i < 25 && !exited; i++) {
+        try {
+          await this.rpc('aria2.getVersion');
+          if (this.proc !== proc) return false;
+          this.ready = true;
+          return true;
+        } catch {
+          await new Promise((r) => setTimeout(r, 200));
+        }
+      }
+      const reason = output
+        .split(/\r?\n/)
+        .filter((l) => /errorCode|error/i.test(l))
+        .pop();
+      this.lastError = `Không khởi động được aria2c. ${(reason || output).trim().slice(0, 240)}`.trim();
+      if (this.proc === proc) this.proc = null;
+      await killTree(proc);
+      return false;
+    } finally {
+      fs.rmSync(confPath, { force: true });
     }
-    this.ready = false;
+  }
+
+  /** Lưu phiên rồi mới tắt, để lượt tải dở còn nguyên ở lần mở sau. */
+  async stop(): Promise<void> {
+    this.stopped = true;
+    const proc = this.proc;
+    if (!proc) return;
+    if (this.ready) {
+      this.ready = false;
+      await this.rpc('aria2.saveSession').catch(() => {});
+      await this.rpc('aria2.forceShutdown').catch(() => {});
+      for (let i = 0; i < 30 && proc.exitCode === null; i++) {
+        await new Promise((r) => setTimeout(r, 100));
+      }
+    }
+    this.proc = null;
+    await killTree(proc);
   }
 
   isReady(): boolean {
     return this.ready;
+  }
+
+  getStatus(): EngineStatus {
+    return { ready: this.ready, starting: this.starting !== null, error: this.lastError };
+  }
+
+  private assertReady() {
+    if (!this.ready) {
+      throw new Error(this.lastError || 'aria2c chưa sẵn sàng, hãy thử lại sau vài giây.');
+    }
   }
 
   private async rpc<T = unknown>(method: string, params: unknown[] = []): Promise<T> {
@@ -141,6 +197,7 @@ export class Aria2Engine {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(5000),
     });
 
     if (!res.ok) {
@@ -170,15 +227,12 @@ export class Aria2Engine {
   }
 
   async addUri(payload: AddAria2TaskPayload, defaultSettings: AppSettings): Promise<string> {
-    if (!this.ready) {
-      throw new Error('aria2c engine chưa sẵn sàng.');
-    }
+    this.assertReady();
+    const { split, perServer } = clampThreads(payload.split || defaultSettings.aria2Split);
     const options: Record<string, string> = {
       dir: payload.dir || defaultSettings.downloadDir,
-      split: String(payload.split || defaultSettings.aria2Split),
-      'max-connection-per-server': String(
-        payload.maxConnectionPerServer || defaultSettings.maxConnectionPerServer
-      ),
+      split: String(split),
+      'max-connection-per-server': String(perServer),
     };
     if (payload.out) options.out = payload.out;
     if (payload.userAgent) options['user-agent'] = payload.userAgent;
@@ -188,9 +242,7 @@ export class Aria2Engine {
   }
 
   async addTorrent(torrentFilePath: string, dir?: string): Promise<string> {
-    if (!this.ready) {
-      throw new Error('aria2c engine chưa sẵn sàng.');
-    }
+    this.assertReady();
     const b64 = fs.readFileSync(torrentFilePath).toString('base64');
     const options: Record<string, string> = {};
     if (dir) options.dir = dir;

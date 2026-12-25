@@ -5,10 +5,11 @@ import type {
   AppSettings,
   BinaryStatus,
   DownloadTask,
-  GlobalStats,
   MediaInfo,
   MediaToolPayload,
   MediaToolProgress,
+  TasksUpdate,
+  WaveformResult,
 } from './types';
 
 const api = {
@@ -32,7 +33,7 @@ const api = {
   // Media Analysis & Downloads
   analyzeMedia: (url: string, allowPlaylist?: boolean): Promise<MediaInfo> =>
     ipcRenderer.invoke('media:analyze', url, allowPlaylist),
-  extractWaveform: (audioUrl: string, bars?: number, filesize?: number | null): Promise<number[]> =>
+  extractWaveform: (audioUrl: string, bars?: number, filesize?: number | null): Promise<WaveformResult> =>
     ipcRenderer.invoke('media:waveform', audioUrl, bars, filesize),
   addMediaTask: (payload: AddMediaTaskPayload): Promise<DownloadTask> =>
     ipcRenderer.invoke('task:addMedia', payload),
@@ -56,15 +57,19 @@ const api = {
 
   // Events
   onTasksUpdate: (
-    callback: (data: { tasks: DownloadTask[]; stats: GlobalStats }) => void
+    callback: (data: TasksUpdate) => void
   ): (() => void) => {
-    const listener = (_event: Electron.IpcRendererEvent, data: { tasks: DownloadTask[]; stats: GlobalStats }) =>
+    const listener = (_event: Electron.IpcRendererEvent, data: TasksUpdate) =>
       callback(data);
     ipcRenderer.on('tasks:update', listener);
     return () => ipcRenderer.removeListener('tasks:update', listener);
   },
 
+  restartAria2: (): Promise<void> => ipcRenderer.invoke('aria2:restart'),
+
   // Media Tools (FFmpeg)
+  probeMedia: (filePath: string): Promise<number | null> =>
+    ipcRenderer.invoke('tools:probe', filePath),
   runMediaTool: (payload: MediaToolPayload): Promise<string> =>
     ipcRenderer.invoke('tools:run', payload),
   onMediaToolProgress: (callback: (progress: MediaToolProgress) => void): (() => void) => {

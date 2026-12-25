@@ -54,6 +54,7 @@ export const AddTaskModal: React.FC<AddTaskModalProps> = ({
   const [trimStartSec, setTrimStartSec] = useState(0);
   const [trimEndSec, setTrimEndSec] = useState(60);
   const [waveformPeaks, setWaveformPeaks] = useState<number[]>([]);
+  const [scannedSeconds, setScannedSeconds] = useState(0);
   const [loadingPeaks, setLoadingPeaks] = useState(false);
   const scannedWaveForRef = useRef<string | null>(null);
   const trimmerSectionRef = useRef<HTMLDivElement | null>(null);
@@ -87,9 +88,10 @@ export const AddTaskModal: React.FC<AddTaskModalProps> = ({
 
     window.mazgeter
       ?.extractWaveform(waveUrl, 8000, mediaInfo?.waveformFilesize)
-      .then((peaks) => {
-        if (!cancelled && Array.isArray(peaks) && peaks.length > 0) {
-          setWaveformPeaks(peaks);
+      .then((wave) => {
+        if (!cancelled && wave.peaks.length > 0) {
+          setWaveformPeaks(wave.peaks);
+          setScannedSeconds(wave.decodedSeconds);
         }
       })
       .catch(() => {})
@@ -249,7 +251,6 @@ export const AddTaskModal: React.FC<AddTaskModalProps> = ({
             dir: saveDir || undefined,
             out: lines.length === 1 && customFileName.trim() ? customFileName.trim() : undefined,
             split: splitThreads,
-            maxConnectionPerServer: splitThreads,
           });
         }
       }
@@ -582,6 +583,7 @@ export const AddTaskModal: React.FC<AddTaskModalProps> = ({
                     videoHasAudio={mediaInfo?.videoHasAudio}
                     thumbnail={mediaInfo?.thumbnail}
                     peaks={waveformPeaks}
+                    scannedSeconds={scannedSeconds}
                     loadingPeaks={loadingPeaks}
                     expanded={!sidebarOpen}
                     startSec={trimStartSec}
@@ -624,7 +626,7 @@ export const AddTaskModal: React.FC<AddTaskModalProps> = ({
                     <option value={4}>4 luồng</option>
                     <option value={8}>8 luồng</option>
                     <option value={16}>16 luồng (Khuyên dùng)</option>
-                    <option value={32}>32 luồng (Tối đa)</option>
+                    <option value={32}>32 luồng (nhiều nguồn)</option>
                   </select>
                 </div>
               </div>

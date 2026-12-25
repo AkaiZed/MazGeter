@@ -149,7 +149,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   setForm({
                     ...form,
                     aria2Split: Number(e.target.value) || 8,
-                    maxConnectionPerServer: Number(e.target.value) || 8,
                   })
                 }
                 className="w-full bg-[#0b0e14] border border-white/[0.08] rounded-xl px-3 py-2 text-xs text-white outline-none"
@@ -158,7 +157,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
             <div>
               <label className="text-xs font-medium text-slate-300 block mb-1.5">
-                Giới hạn tốc độ (KB/s, 0 = không giới hạn)
+                Giới hạn tốc độ (KB/s, 0 = không)
               </label>
               <input
                 type="number"
@@ -171,6 +170,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               />
             </div>
           </div>
+          <p className="text-[11px] text-slate-500">
+            Số tác vụ đồng thời tính riêng cho file trực tiếp và cho video. Giới hạn tốc độ áp cho tổng
+            các file trực tiếp, còn với video thì áp cho từng video. Mỗi máy chủ nhận tối đa 16 kết nối.
+          </p>
         </div>
 
         {/* Engine Binaries Status */}

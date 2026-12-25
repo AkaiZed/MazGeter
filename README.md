@@ -25,7 +25,7 @@ Get it from the **[Releases page](https://github.com/AkaiZed/MazGeter/releases/l
 ### Features
 
 **Files and torrents**, powered by `aria2c`
-- HTTP, HTTPS and FTP with up to 32 connections
+- HTTP, HTTPS and FTP with up to 16 connections per server
 - Magnet links and `.torrent` files
 - Pause, resume and saved sessions
 
@@ -49,6 +49,7 @@ MazGeter runs directly on your PC with no intermediary server.
 npm install
 npm run dev          # development
 npm run typecheck    # type checking
+npm test             # automated tests
 npm run dist:win     # build the installer and zip into release/
 ```
 
@@ -89,7 +90,7 @@ Tải tại **[trang Releases](https://github.com/AkaiZed/MazGeter/releases/late
 ### Tính năng
 
 **Tải file và torrent**, dùng `aria2c`
-- HTTP, HTTPS, FTP với tối đa 32 luồng
+- HTTP, HTTPS, FTP với tối đa 16 kết nối mỗi máy chủ
 - Magnet link và file `.torrent`
 - Tạm dừng, tiếp tục và lưu phiên tải
 
@@ -113,6 +114,7 @@ MazGeter chạy trực tiếp trên máy và không cần máy chủ trung gian.
 npm install
 npm run dev          # chạy thử
 npm run typecheck    # kiểm tra kiểu
+npm test             # automated tests
 npm run dist:win     # đóng gói bản cài đặt và bản zip vào release/
 ```
 

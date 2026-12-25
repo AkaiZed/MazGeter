@@ -5,7 +5,7 @@ import { SettingsView } from './components/SettingsView';
 import { Sidebar } from './components/Sidebar';
 import { TaskList } from './components/TaskList';
 import { TitleBar } from './components/TitleBar';
-import { AppSettings, DownloadTask, GlobalStats, NavTab } from './types';
+import { AppSettings, DownloadTask, EngineStatus, GlobalStats, NavTab } from './types';
 
 const INITIAL_STATS: GlobalStats = {
   downloadSpeed: 0,
@@ -20,6 +20,7 @@ export default function App() {
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [tasks, setTasks] = useState<DownloadTask[]>([]);
   const [stats, setStats] = useState<GlobalStats>(INITIAL_STATS);
+  const [aria2, setAria2] = useState<EngineStatus | null>(null);
   const [settings, setSettings] = useState<AppSettings | null>(null);
 
   useEffect(() => {
@@ -29,6 +30,7 @@ export default function App() {
     const unsub = window.mazgeter?.onTasksUpdate((data) => {
       setTasks(data.tasks);
       setStats(data.stats);
+      setAria2(data.aria2);
     });
     return () => unsub?.();
   }, []);
@@ -58,6 +60,20 @@ export default function App() {
         />
 
         <main className="flex-1 flex flex-col min-w-0 bg-[#0b0e14]">
+          {aria2 && !aria2.ready && !aria2.starting && aria2.error && (
+            <div className="px-5 py-2.5 shrink-0 flex items-center justify-between gap-4 bg-rose-500/10 border-b border-rose-500/25 text-xs text-rose-200">
+              <span className="min-w-0 break-words">
+                Chưa tải được file trực tiếp và torrent. {aria2.error}
+              </span>
+              <button
+                type="button"
+                onClick={() => window.mazgeter?.restartAria2()}
+                className="shrink-0 px-3 py-1.5 rounded-lg bg-rose-500/20 hover:bg-rose-500/30 font-semibold text-white cursor-pointer"
+              >
+                Thử lại
+              </button>
+            </div>
+          )}
           {activeTab === 'download' && (
             <AddTaskModal
               settings={settings}

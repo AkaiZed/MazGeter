@@ -37,6 +37,12 @@ export interface GlobalStats {
   stoppedCount: number;
 }
 
+export interface TasksUpdate {
+  tasks: DownloadTask[];
+  stats: GlobalStats;
+  aria2: EngineStatus;
+}
+
 export interface QualityOption {
   value: string;
   label: string;
@@ -80,12 +86,17 @@ export interface AddMediaTaskPayload {
   isPlaylist?: boolean;
 }
 
+/** Tác vụ yt-dlp chưa xong, lưu lại để tiếp tục ở lần mở sau. */
+export interface PendingMedia {
+  payload: AddMediaTaskPayload;
+  task: DownloadTask;
+}
+
 export interface AddAria2TaskPayload {
   urls: string[];
   dir?: string;
   out?: string;
   split?: number;
-  maxConnectionPerServer?: number;
   userAgent?: string;
   referer?: string;
 }
@@ -94,10 +105,20 @@ export interface AppSettings {
   downloadDir: string;
   maxConcurrentDownloads: number;
   aria2Split: number;
-  maxConnectionPerServer: number;
   speedLimitKbps: number; // 0 = unlimited
-  closeToTray: boolean;
   theme: 'dark' | 'light';
+}
+
+export interface EngineStatus {
+  ready: boolean;
+  starting: boolean;
+  error: string | null;
+}
+
+export interface WaveformResult {
+  peaks: number[];
+  /** Số giây thật sự đã quét; file dài chỉ quét được phần đầu. */
+  decodedSeconds: number;
 }
 
 export interface BinaryInfo {
@@ -121,6 +142,8 @@ export interface MediaToolPayload {
   targetFormat: 'mp4' | 'mp3' | 'mkv' | 'webm' | 'wav' | 'm4a';
   trimStart?: string;
   trimEnd?: string;
+  /** nhanh: sao chép, có thể lệch vài giây. chinh_xac: mã hóa lại. */
+  trimMode?: 'nhanh' | 'chinh_xac';
   audioBitrate?: string;
 }
 

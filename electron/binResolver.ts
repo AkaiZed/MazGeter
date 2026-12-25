@@ -18,6 +18,8 @@ function findInPath(exeName: string): string | null {
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'ignore'],
       windowsHide: true,
+      // where.exe tìm cả thư mục hiện tại, nên chạy từ thư mục hệ thống
+      cwd: process.env.SystemRoot || 'C:\\Windows',
     });
     const first = out.split(/\r?\n/).map((s) => s.trim()).find(Boolean);
     return first && fileExists(first) ? first : null;
@@ -31,6 +33,8 @@ function getCandidateDirs(): string[] {
   if (app?.isPackaged) {
     dirs.push(path.join(process.resourcesPath, 'bin'));
   }
+  // Bản phát hành chỉ dùng công cụ kèm theo; các thư mục dưới đây dành cho máy phát triển
+  if (app?.isPackaged) return dirs;
   const appRoot = app?.getAppPath ? app.getAppPath() : process.cwd();
   dirs.push(path.join(appRoot, 'resources', 'bin'));
   dirs.push(path.join(process.cwd(), 'resources', 'bin'));

@@ -21,6 +21,8 @@ interface TimelineTrimmerProps {
   videoHasAudio?: boolean;
   thumbnail?: string | null;
   peaks: number[];
+  /** Số giây mà peaks bao phủ; phần sau đó chưa quét. */
+  scannedSeconds?: number;
   loadingPeaks?: boolean;
   expanded?: boolean;
   startSec: number;
@@ -108,6 +110,7 @@ export const TimelineTrimmer: React.FC<TimelineTrimmerProps> = ({
   videoHasAudio = false,
   thumbnail,
   peaks,
+  scannedSeconds = 0,
   loadingPeaks,
   expanded = false,
   startSec,
@@ -166,6 +169,10 @@ export const TimelineTrimmer: React.FC<TimelineTrimmerProps> = ({
   const displayPeaks = useMemo(() => {
     return peaks.length > 10 ? peaks : generatePlaceholderPeaks(3200);
   }, [peaks]);
+
+  const hasPeaks = peaks.length > 10;
+  const peaksSpan = hasPeaks && scannedSeconds > 0 ? scannedSeconds : safeDuration;
+  const unscannedFrom = hasPeaks && peaksSpan < safeDuration - 2 ? peaksSpan : null;
 
   // Sync text fields when props change
   useEffect(() => {
@@ -467,7 +474,8 @@ export const TimelineTrimmer: React.FC<TimelineTrimmerProps> = ({
 
     for (let x = 0; x < width; x += barStep) {
       const t = viewStart + (x / width) * visibleSpan;
-      const exactIdx = (t / safeDuration) * (total - 1);
+      if (t > peaksSpan) break;
+      const exactIdx = (t / peaksSpan) * (total - 1);
       const i0 = Math.max(0, Math.min(total - 1, Math.floor(exactIdx)));
       const i1 = Math.max(0, Math.min(total - 1, i0 + 1));
       const frac = exactIdx - i0;
@@ -483,7 +491,8 @@ export const TimelineTrimmer: React.FC<TimelineTrimmerProps> = ({
     ctx.fillStyle = coreColor;
     for (let x = 0; x < width; x += barStep) {
       const t = viewStart + (x / width) * visibleSpan;
-      const exactIdx = (t / safeDuration) * (total - 1);
+      if (t > peaksSpan) break;
+      const exactIdx = (t / peaksSpan) * (total - 1);
       const i0 = Math.max(0, Math.min(total - 1, Math.floor(exactIdx)));
       const i1 = Math.max(0, Math.min(total - 1, i0 + 1));
       const frac = exactIdx - i0;
@@ -494,7 +503,22 @@ export const TimelineTrimmer: React.FC<TimelineTrimmerProps> = ({
         ctx.fillRect(x, midY - innerH, barWidth, innerH * 2);
       }
     }
-  }, [displayPeaks, viewStart, visibleSpan, safeDuration, mode]);
+
+    // Phần chưa quét: phủ xám để không nhầm với khoảng lặng
+    if (unscannedFrom !== null) {
+      const x0 = Math.max(0, ((unscannedFrom - viewStart) / visibleSpan) * width);
+      if (x0 < width) {
+        ctx.fillStyle = 'rgba(100, 116, 139, 0.35)';
+        ctx.fillRect(x0, 0, width - x0, height);
+        if (width - x0 > 60) {
+          ctx.fillStyle = 'rgba(226, 232, 240, 0.85)';
+          ctx.font = '11px sans-serif';
+          ctx.textAlign = 'center';
+          ctx.fillText('Chưa quét', (x0 + width) / 2, midY - 8);
+        }
+      }
+    }
+  }, [displayPeaks, viewStart, visibleSpan, peaksSpan, unscannedFrom, mode]);
 
   useEffect(() => {
     drawWaveform();

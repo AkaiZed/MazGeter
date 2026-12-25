@@ -1,11 +1,15 @@
 import fs from 'fs';
 import path from 'path';
 import { app } from 'electron';
-import { AppSettings, DownloadTask } from './types';
+import { clampInt, clampThreads } from './lib/aria2Args';
+import { readJsonWithBackup, writeJsonAtomic } from './lib/atomicJson';
+import { AppSettings, DownloadTask, PendingMedia } from './types';
 
 interface StoreSchema {
+  schemaVersion: 2;
   settings: AppSettings;
   mediaHistory: DownloadTask[];
+  pendingMedia: PendingMedia[];
 }
 
 function getDefaultSettings(): AppSettings {
@@ -13,10 +17,23 @@ function getDefaultSettings(): AppSettings {
     downloadDir: path.join(app.getPath('downloads'), 'MazGeter'),
     maxConcurrentDownloads: 5,
     aria2Split: 16,
-    maxConnectionPerServer: 16,
     speedLimitKbps: 0,
-    closeToTray: true,
     theme: 'dark',
+  };
+}
+
+/** Sửa giá trị ngoài khoảng cho phép, kể cả cấu hình do bản cũ lưu lại. */
+function sanitizeSettings(input: Partial<AppSettings>, base: AppSettings): AppSettings {
+  const merged = { ...base, ...input };
+  return {
+    downloadDir:
+      typeof merged.downloadDir === 'string' && path.isAbsolute(merged.downloadDir.trim())
+        ? merged.downloadDir.trim()
+        : base.downloadDir,
+    maxConcurrentDownloads: clampInt(merged.maxConcurrentDownloads, 1, 20, base.maxConcurrentDownloads),
+    aria2Split: clampThreads(merged.aria2Split).split,
+    speedLimitKbps: clampInt(merged.speedLimitKbps, 0, 10_000_000, 0),
+    theme: merged.theme === 'light' ? 'light' : 'dark',
   };
 }
 
@@ -42,35 +59,32 @@ export class AppStore {
   }
 
   private load(): StoreSchema {
-    const defaults: StoreSchema = {
-      settings: getDefaultSettings(),
-      mediaHistory: [],
+    const parsed = readJsonWithBackup<Partial<StoreSchema>>(this.filePath) ?? {};
+    return {
+      schemaVersion: 2,
+      settings: sanitizeSettings(parsed.settings ?? {}, getDefaultSettings()),
+      mediaHistory: Array.isArray(parsed.mediaHistory) ? parsed.mediaHistory : [],
+      pendingMedia: Array.isArray(parsed.pendingMedia) ? parsed.pendingMedia : [],
     };
-    try {
-      if (!fs.existsSync(this.filePath)) {
-        return defaults;
-      }
-      const raw = fs.readFileSync(this.filePath, 'utf8');
-      const parsed = JSON.parse(raw) as Partial<StoreSchema>;
-      return {
-        settings: { ...defaults.settings, ...(parsed.settings || {}) },
-        mediaHistory: Array.isArray(parsed.mediaHistory) ? parsed.mediaHistory : [],
-      };
-    } catch {
-      return defaults;
-    }
   }
 
   private save() {
     try {
-      const dir = path.dirname(this.filePath);
-      if (!fs.existsSync(dir)) {
-        fs.mkdirSync(dir, { recursive: true });
-      }
-      fs.writeFileSync(this.filePath, JSON.stringify(this.data, null, 2), 'utf8');
+      writeJsonAtomic(this.filePath, this.data);
     } catch (err) {
       console.error('[AppStore] save error:', err);
     }
+  }
+
+  getPendingMedia(): PendingMedia[] {
+    return [...this.data.pendingMedia];
+  }
+
+  setPendingMedia(pending: PendingMedia[]) {
+    // Bỏ qua lần ghi trùng: hàm này được gọi mỗi khi hàng đợi thay đổi
+    if (pending.length === 0 && this.data.pendingMedia.length === 0) return;
+    this.data.pendingMedia = pending;
+    this.save();
   }
 
   getSettings(): AppSettings {
@@ -78,7 +92,7 @@ export class AppStore {
   }
 
   updateSettings(partial: Partial<AppSettings>): AppSettings {
-    this.data.settings = { ...this.data.settings, ...partial };
+    this.data.settings = sanitizeSettings(partial, this.data.settings);
     this.ensureDownloadDir();
     this.save();
     return this.getSettings();

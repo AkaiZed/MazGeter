@@ -4,6 +4,7 @@ from docx.shared import Inches, Pt, RGBColor
 from docx.enum.text import WD_ALIGN_PARAGRAPH
 from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
+import roadmap_phases  # nội dung mục 4, sửa ở docs/roadmap_phases.py
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUT_PATH = os.path.join(BASE_DIR, "LoTrinh_PhatTrien_MazGeter.docx")
@@ -87,7 +88,7 @@ def build_doc():
     p_meta = doc.add_paragraph()
     p_meta.paragraph_format.space_after = Pt(6)
     r_meta = p_meta.add_run(
-        "Thư mục: E:\\ProfileGit\\MazGeter  |  Git: AkaiZed/MazGeter (main)  |  Nền tảng: Windows Desktop (Electron + React)  |  v1.1 (27/11/2026)"
+        "Thư mục: E:\\ProfileGit\\MazGeter  |  Git: AkaiZed/MazGeter (main)  |  Nền tảng: Windows Desktop (Electron + React)  |  v1.1.1 (25/12/2026)"
     )
     r_meta.font.size = Pt(9.5)
     r_meta.font.color.rgb = RGBColor(0x47, 0x55, 0x69)
@@ -144,7 +145,7 @@ def build_doc():
     add_bullet(
         doc,
         "Engine tải file & Torrent (aria2Engine.ts): ",
-        "Khởi chạy aria2c.exe ngầm qua JSON-RPC nội bộ (port 16808), hỗ trợ tới 32 luồng tải song song, pause/resume, lưu session tự động, Magnet link và file .torrent.",
+        "Khởi chạy aria2c.exe ngầm qua JSON-RPC nội bộ (cổng và mật khẩu đổi mỗi lần chạy), tối đa 16 kết nối tới mỗi máy chủ, pause/resume, lưu session tự động, Magnet link và file .torrent.",
     )
     add_bullet(
         doc,
@@ -154,20 +155,12 @@ def build_doc():
 
     # 4. Lộ trình
     add_heading_styled(doc, "4. Lộ trình phát triển theo từng Giai đoạn", 1)
-
-    add_heading_styled(doc, "Giai đoạn 1 (MVP) — Khung AIO, Lõi kép & Bộ cắt Waveform [HOÀN THÀNH]", 2)
-    add_bullet(doc, "Lõi tải kép: ", "Tích hợp hoàn chỉnh aria2c JSON-RPC (tải đa luồng, Torrent/Magnet) và yt-dlp + FFmpeg (70+ nền tảng).")
-    add_bullet(doc, "Giao diện quản lý tác vụ: ", "Quản lý hàng đợi, mở file/thư mục nhanh, Media Tools (convert, tách nhạc, cắt video offline).")
-    add_bullet(doc, "Bộ cắt Sóng âm & Timeline Zoom: ", "Tối giản (chỉ hiện sau khi phân tích link), hiển thị sóng âm xanh rõ ngắt quãng, kéo đầu–cuối chính xác 0.1s, cuộn chuột zoom 1x–20x.")
-    add_bullet(doc, "Đóng gói & Vận hành: ", "Single Instance, tắt là thoát dứt khoát không chạy ngầm, icon riêng và file Start-MazGeter.bat.")
-
-    add_heading_styled(doc, "Giai đoạn 2 — Đóng gói phát hành Windows (.exe Installer / Portable) [TIẾP THEO]", 2)
-    add_bullet(doc, "Nhúng Binary độc lập: ", "Đưa aria2c.exe, yt-dlp.exe, ffmpeg.exe vào resources/bin/ để build bộ cài NSIS & bản Portable qua electron-builder (người dùng tải về chạy ngay không cần cài môi trường).")
-    add_bullet(doc, "Cổng tải trên Web: ", "Đưa bản release MazGeter.exe lên GitHub Releases và liên kết lên trang cổng tải mazdownloader.vercel.app.")
-
-    add_heading_styled(doc, "Giai đoạn 3 — Mở rộng tiện ích nâng cao", 2)
-    add_bullet(doc, "Tự động cập nhật yt-dlp: ", "Thêm nút cập nhật yt-dlp.exe ngay trong phần Cài đặt để luôn tương thích thuật toán mới của các nền tảng video.")
-    add_bullet(doc, "Browser Extension / Deep Link: ", "Bắt link tải trực tiếp từ trình duyệt Chrome/Edge/Cốc Cốc chuyển thẳng vào MazGeter.")
+    roadmap_phases.render(
+        doc,
+        lambda text: add_heading_styled(doc, text, 2),
+        lambda lead, body: add_bullet(doc, lead, body),
+        lambda headers, rows: add_table(doc, headers, rows),
+    )
 
     # 5. Changelog
     add_heading_styled(doc, "5. Nhật ký chỉnh sửa & Cập nhật (Changelog)", 1)
@@ -181,6 +174,8 @@ def build_doc():
             ["v1.0.3 — 26/11/2026", "Bật Single Instance (1 phiên duy nhất), bỏ chạy ngầm Tray (đóng là thoát hẳn), tạo icon PNG/ICO riêng và xuất tài liệu Word.", "Hoàn thành"],
             ["v1.0.4 — 27/11/2026", "Nâng cấp Waveform Trimmer độ phân giải cao (Canvas đường bao liên tục từng pixel); khóa cuộn trang ngoài khi zoom/chỉnh loa; bổ sung tốc độ phát split-button (0.1x–10x), âm lượng riêng trong app (lăn chuột ±5%), thanh cuộn vùng zoom tách biệt & chỉ dẫn mốc cắt khi zoom sâu.", "Hoàn thành"],
             ["v1.1 — 27/11/2026", "Đưa form tải xuống ra màn hình chính, gộp tab Đang tải & Tạm dừng, nút ẩn/hiện thanh bên đồng bộ mọi trang, tự động phân tích ngay khi dán link, cần gạt Chỉ tải 1 video / Tải full danh sách, kích âm thanh 0–200% (nghe thử + xuất FFmpeg), đồng bộ phát video DASH + âm thanh gốc ở MP4, chế độ phóng to Video toàn khung không giật khi zoom sóng âm, sắp xếp định dạng (MP4, MP3, MKV, M4A, WAV), chân trang ndmanh.vercel.app, đóng gói MazGeter.exe riêng (auto-replace phiên cũ) và shortcut Windows Search.", "Hoàn thành"],
+            ["Tài liệu — 25/12/2026", "Viết lại toàn bộ mục 4 thành hướng dẫn thực hiện từng bước (quyết định, hợp đồng dữ liệu, kiểm thử, tiêu chí xong, bẫy cần tránh), tách nội dung sang docs/roadmap_phases.py. Giai đoạn 2 chuyển sang HOÀN THÀNH vì v1.1.0 đã đóng gói; thêm Giai đoạn 2.5 (bản vá v1.1.1) và tách Giai đoạn 3 thành 3A, 3B. Chỉ sửa tài liệu, chưa sửa code.", "Hoàn thành (tài liệu)"],
+            ["v1.1.1 — 25/12/2026", "Vá 19 lỗi G1 đến G27 trong báo cáo: khóa cổng aria2 (cổng và mật khẩu đổi mỗi lần chạy), giới hạn 16 kết nối mỗi máy chủ, cắt đúng độ dài, mở lần hai không tắt bản đang tải, thoát có lưu phiên, video tạm dừng và tiếp tục được, xếp hàng, giới hạn tốc độ. Sửa thêm lỗi tải đoạn cắt sau khi đã tải trọn video. Có 35 test tự động.", "Đã sửa và đóng gói, chưa phát hành, chưa thử trên Windows sạch"],
         ],
     )
 

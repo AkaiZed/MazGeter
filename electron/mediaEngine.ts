@@ -1,14 +1,28 @@
-import { ChildProcess, spawn } from 'child_process';
+import { ChildProcess, execFile, spawn } from 'child_process';
 import fs from 'fs';
 import path from 'path';
 import { resolveBinary } from './binResolver';
 import {
+  buildDownloadArgs,
+  buildVolumeArgs,
+  FILE_MARKER,
+  normalizeMediaUrl,
+  VOLUME_SOURCE_TAG,
+  volumeGain,
+} from './lib/mediaArgs';
+import { eachLine, killTree } from './lib/processUtils';
+import { buildTrimArgs, encodeArgs, resolveTrimRange, uniquePath } from './lib/trimArgs';
+import { computePeaks, fetchCapped, fetchRanges, WAVEFORM_SAMPLE_RATE } from './lib/waveform';
+import {
   AddMediaTaskPayload,
+  AppSettings,
   DownloadTask,
   MediaInfo,
   MediaToolPayload,
   MediaToolProgress,
+  PendingMedia,
   QualityOption,
+  WaveformResult,
 } from './types';
 
 function formatDuration(seconds: number | null | undefined): string {
@@ -31,12 +45,55 @@ function parseSizeToBytes(numStr: string, unit: string): number {
   return Math.round(val);
 }
 
-export class MediaEngine {
-  private activeProcesses = new Map<string, ChildProcess>();
-  private activeTasks = new Map<string, DownloadTask>();
+interface MediaJob {
+  payload: AddMediaTaskPayload;
+  task: DownloadTask;
+  child: ChildProcess | null;
+  /** Tăng mỗi lần chạy, tạm dừng hoặc hủy; kết quả của lần chạy cũ bị bỏ qua. */
+  run: number;
+  stopped: Promise<void>;
+  /** File yt-dlp đang ghi dở, dọn khi người dùng hủy. */
+  partials: Set<string>;
+}
 
-  getActiveTasks(): DownloadTask[] {
-    return Array.from(this.activeTasks.values());
+export interface MediaEngineHost {
+  getSettings: () => AppSettings;
+  savePending: (pending: PendingMedia[]) => void;
+  onUpdate: () => void;
+  onComplete: (task: DownloadTask) => void;
+}
+
+export class MediaEngine {
+  private jobs = new Map<string, MediaJob>();
+  private toolProcesses = new Map<ChildProcess, string>();
+  private stopping = false;
+
+  constructor(private host: MediaEngineHost) {}
+
+  /** Mọi tác vụ chưa xong: đang chạy, đang chờ và tạm dừng. */
+  getTasks(): DownloadTask[] {
+    return Array.from(this.jobs.values(), (j) => ({ ...j.task }));
+  }
+
+  /** Nạp lại tác vụ dở của lần chạy trước ở trạng thái Tạm dừng. */
+  restore(pending: PendingMedia[]) {
+    for (const { payload, task } of pending) {
+      this.jobs.set(task.id, {
+        payload,
+        task: { ...task, status: 'paused', downloadSpeed: 0, eta: '--' },
+        child: null,
+        run: 0,
+        stopped: Promise.resolve(),
+        partials: new Set(),
+      });
+    }
+  }
+
+  private savePending() {
+    if (this.stopping) return;
+    this.host.savePending(
+      Array.from(this.jobs.values(), (j) => ({ payload: j.payload, task: j.task }))
+    );
   }
 
   async analyzeUrl(url: string, allowPlaylist = false): Promise<MediaInfo> {
@@ -46,20 +103,22 @@ export class MediaEngine {
     }
 
     const args = [
+      '--encoding',
+      'utf-8',
       '--dump-single-json',
       '--no-warnings',
       '--skip-download',
-      '--no-check-certificates',
       allowPlaylist ? '--flat-playlist' : '--no-playlist',
-      url,
+      '--',
+      normalizeMediaUrl(url),
     ];
 
     const rawJson = await new Promise<string>((resolve, reject) => {
       const child = spawn(ytDlp, args, { windowsHide: true });
       let stdout = '';
       let stderr = '';
-      child.stdout.on('data', (d) => (stdout += d.toString()));
-      child.stderr.on('data', (d) => (stderr += d.toString()));
+      child.stdout.setEncoding('utf8').on('data', (d: string) => (stdout += d));
+      child.stderr.setEncoding('utf8').on('data', (d: string) => (stderr += d));
       child.on('error', reject);
       child.on('close', (code) => {
         if (code === 0 && stdout.trim()) {
@@ -268,60 +327,37 @@ export class MediaEngine {
     };
 
     try {
+      const signal = AbortSignal.timeout(20000);
       let totalSize = knownSize && knownSize > 0 ? knownSize : 0;
       if (!totalSize) {
-        const head = await fetch(url, { method: 'HEAD', headers });
-        const len = Number(head.headers.get('content-length') || 0);
-        if (len > 0) totalSize = len;
+        const head = await fetch(url, { method: 'HEAD', headers, signal });
+        totalSize = Number(head.headers.get('content-length') || 0);
       }
 
       // Cap download at 15MB so huge multi-hour streams never stall
       const maxBytes = 15 * 1024 * 1024;
-      const targetSize = totalSize > 0 ? Math.min(totalSize, maxBytes) : 0;
+      const targetSize = Math.min(totalSize, maxBytes);
 
       // Parallel 8-chunk Range fetch bypasses YouTube's single-stream throttle (~0.5-1.5s for 15min!)
       if (targetSize >= 256 * 1024) {
-        const chunks = 8;
-        const partSize = Math.ceil(targetSize / chunks);
-        const ranges: Array<[number, number]> = [];
-        for (let i = 0; i < chunks; i++) {
-          const start = i * partSize;
-          const end = Math.min(targetSize - 1, start + partSize - 1);
-          if (start <= end) ranges.push([start, end]);
-        }
-
-        const parts = await Promise.all(
-          ranges.map(async ([start, end]) => {
-            const res = await fetch(url, {
-              headers: { ...headers, Range: `bytes=${start}-${end}` },
-            });
-            if (!res.ok && res.status !== 206) {
-              throw new Error(`HTTP ${res.status}`);
-            }
-            return Buffer.from(await res.arrayBuffer());
-          })
-        );
-        return Buffer.concat(parts);
+        return await fetchRanges(url, headers, targetSize, signal);
       }
-
-      // Single fast fetch for small files
-      const res = await fetch(url, { headers });
-      if (!res.ok) return null;
-      return Buffer.from(await res.arrayBuffer());
+      return await fetchCapped(url, headers, maxBytes, signal);
     } catch {
       return null;
     }
   }
 
-  async extractWaveform(audioUrl: string, bars = 8000, filesize?: number | null): Promise<number[]> {
+  async extractWaveform(audioUrl: string, bars = 8000, filesize?: number | null): Promise<WaveformResult> {
+    const empty: WaveformResult = { peaks: [], decodedSeconds: 0 };
     const ffmpeg = resolveBinary('ffmpeg.exe');
-    if (!ffmpeg || !audioUrl) return [];
+    if (!ffmpeg || !/^https?:\/\//i.test(audioUrl)) return empty;
 
     // 1. Download tiny low-bitrate audio into RAM in parallel (~0.5-1.5s)
     const audioBuf = await this.fetchAudioFast(audioUrl, filesize);
 
     // 2. Decode locally via FFmpeg (~0.1-0.2s)
-    return new Promise<number[]>((resolve) => {
+    return new Promise<WaveformResult>((resolve) => {
       const args = [
         '-v',
         'error',
@@ -331,7 +367,7 @@ export class MediaEngine {
         '-ac',
         '1',
         '-ar',
-        '8000',
+        String(WAVEFORM_SAMPLE_RATE),
         '-f',
         's16le',
         'pipe:1',
@@ -346,37 +382,10 @@ export class MediaEngine {
         done = true;
         clearTimeout(timer);
         const buf = Buffer.concat(chunks);
-        const sampleCount = Math.floor(buf.length / 2);
-        if (sampleCount < 10) {
-          resolve([]);
-          return;
-        }
-
-        const bucketSize = Math.max(1, Math.floor(sampleCount / bars));
-        const rawVals: number[] = [];
-        let maxVal = 1;
-
-        for (let b = 0; b < bars; b++) {
-          const start = b * bucketSize;
-          const end = Math.min(sampleCount, start + bucketSize);
-          let sumSq = 0;
-          let peak = 0;
-          let count = 0;
-          const step = Math.max(1, Math.floor((end - start) / 120));
-          for (let i = start; i < end; i += step) {
-            const val = Math.abs(buf.readInt16LE(i * 2));
-            sumSq += val * val;
-            if (val > peak) peak = val;
-            count++;
-          }
-          const rms = count > 0 ? Math.sqrt(sumSq / count) : 0;
-          const energy = rms * 0.2 + peak * 0.8;
-          rawVals.push(energy);
-          if (energy > maxVal) maxVal = energy;
-        }
-
-        const normalized = rawVals.map((p) => Number(Math.min(1, Math.pow(p / maxVal, 1.05)).toFixed(3)));
-        resolve(normalized);
+        resolve({
+          peaks: computePeaks(buf, bars),
+          decodedSeconds: buf.length / 2 / WAVEFORM_SAMPLE_RATE,
+        });
       };
 
       const timer = setTimeout(() => {
@@ -394,7 +403,7 @@ export class MediaEngine {
         if (!done) {
           done = true;
           clearTimeout(timer);
-          resolve([]);
+          resolve(empty);
         }
       });
 
@@ -405,136 +414,129 @@ export class MediaEngine {
     });
   }
 
-  startDownload(
-    payload: AddMediaTaskPayload,
-    defaultDir: string,
-    onUpdate: (task: DownloadTask) => void,
-    onComplete: (task: DownloadTask) => void
-  ): DownloadTask {
-    const ytDlp = resolveBinary('yt-dlp.exe');
-    const ffmpeg = resolveBinary('ffmpeg.exe');
-    if (!ytDlp) {
-      throw new Error('Không tìm thấy yt-dlp.exe.');
-    }
+  addTask(payload: AddMediaTaskPayload): DownloadTask {
+    const settings = this.host.getSettings();
+    const clean = { ...payload, url: normalizeMediaUrl(payload.url) };
+    // Báo mốc cắt sai ngay lúc thêm, không chờ tới lượt chạy
+    resolveTrimRange(clean.trimStart, clean.trimEnd, null);
 
-    const dir = payload.dir || defaultDir;
-    if (!fs.existsSync(dir)) {
-      fs.mkdirSync(dir, { recursive: true });
-    }
-
-    const id = `yt-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-    const isAudio = ['mp3', 'm4a', 'wav'].includes(payload.format);
+    const isAudio = ['mp3', 'm4a', 'wav'].includes(clean.format);
     const qualityTag = isAudio
-      ? `${payload.format.toUpperCase()} ${payload.quality}k`
-      : `${payload.format.toUpperCase()} ${payload.quality === 'best' ? 'BEST' : `${payload.quality}p`}`;
+      ? `${clean.format.toUpperCase()} ${clean.quality}k`
+      : `${clean.format.toUpperCase()} ${clean.quality === 'best' ? 'BEST' : `${clean.quality}p`}`;
 
     const task: DownloadTask = {
-      id,
+      id: `yt-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
       engine: 'yt-dlp',
-      name: payload.title || payload.url,
-      url: payload.url,
-      status: 'active',
+      name: clean.title || clean.url,
+      url: clean.url,
+      status: 'waiting',
       totalLength: 0,
       completedLength: 0,
       downloadSpeed: 0,
       uploadSpeed: 0,
       progress: 0,
-      eta: 'Đang khởi tạo...',
-      dir,
-      thumbnail: payload.thumbnail || undefined,
+      eta: '--',
+      dir: clean.dir || settings.downloadDir,
+      thumbnail: clean.thumbnail || undefined,
       formatLabel: qualityTag,
       createdAt: Date.now(),
     };
+    this.jobs.set(task.id, {
+      payload: clean,
+      task,
+      child: null,
+      run: 0,
+      stopped: Promise.resolve(),
+      partials: new Set(),
+    });
+    this.schedule();
+    return { ...task };
+  }
 
-    const outputTemplate = payload.isPlaylist
-      ? path.join(dir, '%(playlist_title)s', '%(playlist_index)02d - %(title).120s.%(ext)s')
-      : path.join(dir, '%(title).140s.%(ext)s');
-
-    const args: string[] = [
-      '--newline',
-      '--no-warnings',
-      '--no-check-certificates',
-      '--progress',
-      '-o',
-      outputTemplate,
-    ];
-
-    if (!payload.isPlaylist) {
-      args.push('--no-playlist');
+  /** Chạy các tác vụ đang chờ cho tới khi đủ số tác vụ đồng thời trong Cài đặt. */
+  schedule() {
+    if (this.stopping) return;
+    const max = this.host.getSettings().maxConcurrentDownloads;
+    let active = 0;
+    for (const job of this.jobs.values()) if (job.task.status === 'active') active++;
+    for (const job of this.jobs.values()) {
+      if (active >= max) break;
+      if (job.task.status !== 'waiting') continue;
+      active++;
+      job.task.status = 'active';
+      job.task.eta = 'Đang khởi tạo...';
+      void this.runJob(job);
     }
+    this.savePending();
+    this.host.onUpdate();
+  }
 
-    if (ffmpeg) {
-      args.push('--ffmpeg-location', path.dirname(ffmpeg));
-    }
+  private async runJob(job: MediaJob) {
+    const run = ++job.run;
+    const { task, payload } = job;
+    try {
+      // Lần chạy trước có thể chưa thoát hẳn và còn giữ file .part
+      await job.stopped;
+      if (job.run !== run) return;
 
-    if (isAudio) {
-      args.push(
-        '-f',
-        'bestaudio/best',
-        '-x',
-        '--audio-format',
-        payload.format,
-        '--audio-quality',
-        `${payload.quality || '192'}K`
-      );
-    } else {
-      const h = payload.quality && payload.quality !== 'best' ? payload.quality : null;
-      const fmtSelector = h
-        ? `bestvideo[height<=${h}]+bestaudio/best[height<=${h}]/best`
-        : 'bestvideo+bestaudio/best';
-      args.push('-f', fmtSelector, '--merge-output-format', payload.format);
-    }
+      const files = await this.runYtDlp(job, run);
+      if (job.run !== run) return;
 
-    if (payload.downloadSubtitles) {
-      args.push(
-        '--write-subs',
-        '--write-auto-subs',
-        '--sub-langs',
-        payload.subtitleLang || 'vi,en',
-        '--convert-subs',
-        'srt'
-      );
-    }
-
-    if (payload.trimStart || payload.trimEnd) {
-      const start = payload.trimStart?.trim() || '00:00:00';
-      const end = payload.trimEnd?.trim() || 'inf';
-      args.push('--download-sections', `*${start}-${end}`, '--force-keyframes-at-cuts');
-    }
-
-    if (
-      typeof payload.volumePercent === 'number' &&
-      Number.isFinite(payload.volumePercent) &&
-      Math.round(payload.volumePercent) !== 100
-    ) {
-      const gain = Math.max(0, Math.min(2, payload.volumePercent / 100)).toFixed(2);
-      if (isAudio) {
-        args.push('--postprocessor-args', `ExtractAudio+ffmpeg_o:-af volume=${gain}`);
-      } else {
-        args.push('--postprocessor-args', `Merger+ffmpeg_o:-c:v copy -c:a aac -af volume=${gain}`);
+      const gain = volumeGain(payload.volumePercent);
+      if (gain !== null) {
+        task.progress = 99;
+        task.downloadSpeed = 0;
+        task.eta = 'Đang chỉnh âm lượng...';
+        this.host.onUpdate();
+        for (const file of files) {
+          const done = await this.applyVolume(job, file, gain);
+          if (job.run !== run) return;
+          task.filePath = done;
+          task.name = path.basename(done);
+        }
       }
+
+      task.status = 'complete';
+      task.progress = 100;
+      task.completedLength = task.totalLength || task.completedLength;
+      task.eta = 'Xong';
+    } catch (err) {
+      if (job.run !== run) return;
+      task.status = 'error';
+      task.eta = 'Lỗi';
+      task.errorMessage = (err instanceof Error ? err.message : String(err)).slice(-240);
     }
+    task.downloadSpeed = 0;
+    this.jobs.delete(task.id);
+    this.host.onComplete({ ...task });
+    this.schedule();
+  }
 
-    args.push(payload.url);
+  private async runYtDlp(job: MediaJob, run: number): Promise<string[]> {
+    const { task, payload } = job;
+    const ytDlp = resolveBinary('yt-dlp.exe');
+    if (!ytDlp) throw new Error('Không tìm thấy yt-dlp.exe.');
+    const ffmpeg = resolveBinary('ffmpeg.exe');
+    fs.mkdirSync(task.dir, { recursive: true });
 
-    this.activeTasks.set(id, task);
-    onUpdate({ ...task });
-
-    const child = spawn(ytDlp, args, { windowsHide: true });
-    this.activeProcesses.set(id, child);
-
-    let lastStderr = '';
-
+    const files: string[] = [];
     const handleLine = (line: string) => {
       const trimmed = line.trim();
-      if (!trimmed) return;
+      if (!trimmed || job.run !== run) return;
 
-      // Capture destination filename
-      const destMatch = trimmed.match(/\[(?:download|Merger|ExtractAudio)\]\s+(?:Destination:\s+|Merging formats into\s+"?)(.+?)"?$/i);
-      if (destMatch && destMatch[1]) {
-        const candidate = destMatch[1].replace(/^"|"$/g, '').trim();
-        task.filePath = candidate;
-        task.name = path.basename(candidate);
+      if (trimmed.startsWith(FILE_MARKER)) {
+        const file = trimmed.slice(FILE_MARKER.length);
+        files.push(file);
+        task.filePath = file;
+        task.name = path.basename(file);
+        return;
+      }
+
+      const destMatch = trimmed.match(/^\[download\] Destination: (.+)$/);
+      if (destMatch) {
+        job.partials.add(destMatch[1]);
+        if (!payload.title) task.name = path.basename(destMatch[1]);
       }
 
       // Parse progress: [download]  42.3% of ~ 125.40MiB at   12.30MiB/s ETA 00:08
@@ -544,15 +546,12 @@ export class MediaEngine {
       if (progMatch) {
         const pct = parseFloat(progMatch[1]);
         const total = parseSizeToBytes(progMatch[2], progMatch[3]);
-        const speed = progMatch[4] && progMatch[5] ? parseSizeToBytes(progMatch[4], progMatch[5]) : 0;
-        const eta = progMatch[6] || '--';
-
         task.progress = Math.min(99.9, Number(pct.toFixed(1)));
         task.totalLength = total;
         task.completedLength = Math.round((total * pct) / 100);
-        task.downloadSpeed = speed;
-        task.eta = eta;
-        onUpdate({ ...task });
+        task.downloadSpeed =
+          progMatch[4] && progMatch[5] ? parseSizeToBytes(progMatch[4], progMatch[5]) : 0;
+        task.eta = progMatch[6] || '--';
         return;
       }
 
@@ -560,171 +559,224 @@ export class MediaEngine {
         task.progress = 99;
         task.downloadSpeed = 0;
         task.eta = 'Đang ghép/chuyển đổi FFmpeg...';
-        onUpdate({ ...task });
+        this.host.onUpdate();
       }
     };
 
-    child.stdout.on('data', (chunk) => {
-      chunk.toString().split(/\r?\n/).forEach(handleLine);
-    });
-
-    child.stderr.on('data', (chunk) => {
-      const text = chunk.toString();
-      lastStderr = text.trim() || lastStderr;
-    });
-
-    child.on('close', (code) => {
-      this.activeProcesses.delete(id);
-      if (task.status === 'removed') {
-        this.activeTasks.delete(id);
-        return;
-      }
-      if (code === 0) {
-        task.status = 'complete';
-        task.progress = 100;
-        task.downloadSpeed = 0;
-        task.completedLength = task.totalLength || task.completedLength;
-        task.eta = 'Xong';
-      } else {
-        task.status = 'error';
-        task.downloadSpeed = 0;
-        task.eta = 'Lỗi';
-        task.errorMessage = lastStderr.slice(0, 240) || `yt-dlp thoát với mã ${code}`;
-      }
-      this.activeTasks.delete(id);
-      onComplete({ ...task });
-    });
-
-    child.on('error', (err) => {
-      this.activeProcesses.delete(id);
-      task.status = 'error';
-      task.errorMessage = err.message;
-      this.activeTasks.delete(id);
-      onComplete({ ...task });
-    });
-
-    return { ...task };
+    await this.runChild(
+      job,
+      ytDlp,
+      buildDownloadArgs(payload, {
+        dir: task.dir,
+        ffmpegDir: ffmpeg ? path.dirname(ffmpeg) : undefined,
+        speedLimitKbps: this.host.getSettings().speedLimitKbps,
+      }),
+      handleLine
+    );
+    return files;
   }
 
-  cancelTask(id: string): boolean {
-    const task = this.activeTasks.get(id);
-    const proc = this.activeProcesses.get(id);
-    if (task) {
-      task.status = 'removed';
-      this.activeTasks.delete(id);
-    }
-    if (proc) {
-      try {
-        proc.kill('SIGKILL');
-      } catch {
-        // ignore
-      }
-      this.activeProcesses.delete(id);
-      return true;
-    }
-    return false;
+  /** Ghi bản đã chỉnh ra file tạm rồi mới đổi tên, nên bị ngắt giữa chừng vẫn chạy lại được. */
+  private async applyVolume(job: MediaJob, source: string, gain: number): Promise<string> {
+    const ffmpeg = resolveBinary('ffmpeg.exe');
+    if (!ffmpeg) throw new Error('Không tìm thấy ffmpeg.exe để chỉnh âm lượng.');
+    const { dir, name, ext } = path.parse(source);
+    const base = name.endsWith(VOLUME_SOURCE_TAG) ? name.slice(0, -VOLUME_SOURCE_TAG.length) : name;
+    const temp = path.join(dir, `${base}.tam${ext}`);
+    job.partials.add(source);
+    job.partials.add(temp);
+    await this.runChild(
+      job,
+      ffmpeg,
+      ['-v', 'error', '-nostdin', ...buildVolumeArgs(source, temp, gain, job.payload.quality)],
+      () => {}
+    );
+    const output = uniquePath(path.join(dir, `${base}${ext}`));
+    fs.renameSync(temp, output);
+    fs.rmSync(source, { force: true });
+    return output;
   }
 
-  stopAll() {
-    for (const proc of this.activeProcesses.values()) {
-      try {
-        proc.kill();
-      } catch {
-        // ignore
-      }
-    }
-    this.activeProcesses.clear();
-    this.activeTasks.clear();
+  private runChild(
+    job: MediaJob,
+    exe: string,
+    args: string[],
+    onLine: (line: string) => void
+  ): Promise<void> {
+    return new Promise((resolve, reject) => {
+      const child = spawn(exe, args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+      job.child = child;
+      let lastError = '';
+      eachLine(child.stdout, onLine);
+      eachLine(child.stderr, (line) => {
+        if (line.trim()) lastError = line.trim();
+      });
+      child.on('error', reject);
+      child.on('close', (code) => {
+        if (job.child === child) job.child = null;
+        if (code === 0) resolve();
+        else reject(new Error(lastError || `${path.basename(exe)} thoát với mã ${code}`));
+      });
+    });
   }
 
-  runFfmpegTool(
+  private stopJob(job: MediaJob): Promise<void> {
+    job.run++;
+    if (job.child) job.stopped = killTree(job.child);
+    return job.stopped;
+  }
+
+  async pauseTask(id: string) {
+    const job = this.jobs.get(id);
+    if (!job || job.task.status === 'paused') return;
+    job.task.status = 'paused';
+    job.task.downloadSpeed = 0;
+    job.task.eta = '--';
+    const stopped = this.stopJob(job);
+    this.schedule();
+    await stopped;
+  }
+
+  resumeTask(id: string) {
+    const job = this.jobs.get(id);
+    if (!job || job.task.status !== 'paused') return;
+    job.task.status = 'waiting';
+    this.schedule();
+  }
+
+  /** Hủy tác vụ và dọn các file đang tải dở của chính nó. */
+  async cancelTask(id: string) {
+    const job = this.jobs.get(id);
+    if (!job) return;
+    this.jobs.delete(id);
+    const stopped = this.stopJob(job);
+    this.schedule();
+    await stopped;
+    for (const file of job.partials) {
+      const leftovers = [`${file}.part`, `${file}.ytdl`];
+      // File trung gian do app đặt tên: luồng riêng (.f137.mp4) hoặc bản chưa chỉnh âm lượng
+      if (/\.(f\d+[\w-]*|goc|tam)\.\w+$/.test(file)) leftovers.push(file);
+      for (const leftover of leftovers) {
+        try {
+          fs.rmSync(leftover, { force: true });
+        } catch {
+          // file còn bị giữ thì để lại
+        }
+      }
+    }
+  }
+
+  /** Gọi khi thoát app: lưu tác vụ dở rồi tắt mọi tiến trình do app mở. */
+  async stopAll(): Promise<void> {
+    this.savePending();
+    this.stopping = true;
+    const tools = Array.from(this.toolProcesses, async ([child, output]) => {
+      await killTree(child);
+      fs.rmSync(output, { force: true });
+    });
+    await Promise.allSettled([...Array.from(this.jobs.values(), (j) => this.stopJob(j)), ...tools]);
+  }
+
+  /** Độ dài file tính bằng giây, null nếu không đọc được. */
+  probeDuration(filePath: string): Promise<number | null> {
+    const ffprobe = resolveBinary('ffprobe.exe');
+    if (!ffprobe) return Promise.resolve(null);
+    return new Promise((resolve) => {
+      execFile(
+        ffprobe,
+        ['-v', 'error', '-show_entries', 'format=duration', '-of', 'csv=p=0', filePath],
+        { windowsHide: true, timeout: 15000 },
+        (err, stdout) => {
+          const seconds = parseFloat(stdout);
+          resolve(!err && Number.isFinite(seconds) && seconds > 0 ? seconds : null);
+        }
+      );
+    });
+  }
+
+  async runFfmpegTool(
     payload: MediaToolPayload,
-    defaultDir: string,
     onProgress: (p: MediaToolProgress) => void
-  ): string {
+  ): Promise<string> {
     const ffmpeg = resolveBinary('ffmpeg.exe');
     if (!ffmpeg) {
       throw new Error('Không tìm thấy ffmpeg.exe.');
     }
 
-    const jobId = `ff-${Date.now()}`;
-    const outDir = payload.outputDir || path.dirname(payload.inputPath) || defaultDir;
-    const baseName = path.basename(payload.inputPath, path.extname(payload.inputPath));
+    const duration = await this.probeDuration(payload.inputPath);
+    const { dir, name } = path.parse(payload.inputPath);
     const suffix =
       payload.action === 'trim'
         ? '_trimmed'
         : payload.action === 'extract-audio'
         ? '_audio'
         : '_converted';
-    const outputPath = path.join(outDir, `${baseName}${suffix}.${payload.targetFormat}`);
+    const outputPath = uniquePath(
+      path.join(payload.outputDir || dir, `${name}${suffix}.${payload.targetFormat}`)
+    );
 
-    const args: string[] = ['-y'];
-    if (payload.action === 'trim' && payload.trimStart?.trim()) {
-      args.push('-ss', payload.trimStart.trim());
+    let toolArgs: string[];
+    let expected = duration;
+    if (payload.action === 'trim') {
+      const { start, end } = resolveTrimRange(payload.trimStart, payload.trimEnd, duration);
+      expected = end === null ? null : end - start;
+      toolArgs = buildTrimArgs({
+        input: payload.inputPath,
+        output: outputPath,
+        start,
+        end,
+        mode: payload.trimMode ?? 'chinh_xac',
+        format: payload.targetFormat,
+        bitrate: payload.audioBitrate,
+      });
+    } else {
+      toolArgs = [
+        '-i',
+        payload.inputPath,
+        ...encodeArgs(payload.targetFormat, payload.audioBitrate),
+        outputPath,
+      ];
     }
-    args.push('-i', payload.inputPath);
-    if (payload.action === 'trim' && payload.trimEnd?.trim()) {
-      args.push('-to', payload.trimEnd.trim());
-    }
 
-    if (payload.action === 'extract-audio' || ['mp3', 'm4a', 'wav'].includes(payload.targetFormat)) {
-      args.push('-vn');
-      if (payload.targetFormat === 'mp3') {
-        args.push('-c:a', 'libmp3lame', '-b:a', `${payload.audioBitrate || '192'}k`);
-      } else if (payload.targetFormat === 'm4a') {
-        args.push('-c:a', 'aac', '-b:a', `${payload.audioBitrate || '192'}k`);
-      }
-    } else if (payload.action === 'trim' && path.extname(payload.inputPath).slice(1).toLowerCase() === payload.targetFormat) {
-      args.push('-c', 'copy');
-    }
+    const jobId = `ff-${Date.now()}`;
+    const report = (p: Partial<MediaToolProgress>) =>
+      onProgress({ jobId, status: 'running', percent: 0, stage: 'Đang xử lý bằng FFmpeg...', ...p });
+    report({});
 
-    args.push(outputPath);
-
-    onProgress({
-      jobId,
-      status: 'running',
-      percent: 15,
-      stage: 'Đang xử lý bằng FFmpeg...',
-      outputPath,
-    });
-
-    const child = spawn(ffmpeg, args, { windowsHide: true });
+    // -n: không bao giờ ghi đè, kể cả khi file vừa xuất hiện sau lúc chọn tên
+    const child = spawn(
+      ffmpeg,
+      ['-n', '-nostdin', '-v', 'error', '-nostats', '-progress', 'pipe:1', ...toolArgs],
+      { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] }
+    );
+    this.toolProcesses.set(child, outputPath);
     let lastErr = '';
-    let tick = 20;
 
-    child.stderr.on('data', (chunk) => {
-      const s = chunk.toString();
-      lastErr = s.trim() || lastErr;
-      if (s.includes('time=')) {
-        tick = Math.min(95, tick + 4);
-        const timeMatch = s.match(/time=(\d+:\d+:\d+\.\d+)/);
-        onProgress({
-          jobId,
-          status: 'running',
-          percent: tick,
-          stage: timeMatch ? `Đang xử lý (${timeMatch[1]})...` : 'Đang chuyển đổi...',
-          outputPath,
-        });
-      }
+    eachLine(child.stdout, (line) => {
+      const match = line.match(/^out_time_us=(\d+)/);
+      if (!match) return;
+      const seconds = Number(match[1]) / 1e6;
+      report({
+        percent: expected ? Math.min(99, Math.round((seconds / expected) * 100)) : 0,
+        stage: `Đang xử lý (${formatDuration(seconds)}${expected ? ` / ${formatDuration(expected)}` : ''})...`,
+      });
+    });
+    eachLine(child.stderr, (line) => {
+      if (line.trim()) lastErr = line.trim();
     });
 
+    const fail = (message: string) => {
+      this.toolProcesses.delete(child);
+      if (this.stopping) return;
+      report({ status: 'error', stage: 'Lỗi FFmpeg', error: message.slice(-240) });
+    };
+    child.on('error', (err) => fail(err.message));
     child.on('close', (code) => {
       if (code === 0) {
-        onProgress({
-          jobId,
-          status: 'complete',
-          percent: 100,
-          stage: 'Hoàn thành!',
-          outputPath,
-        });
+        this.toolProcesses.delete(child);
+        report({ status: 'complete', percent: 100, stage: 'Hoàn thành!', outputPath });
       } else {
-        onProgress({
-          jobId,
-          status: 'error',
-          percent: 0,
-          stage: 'Lỗi FFmpeg',
-          error: lastErr.slice(-240) || `FFmpeg thoát với mã ${code}`,
-        });
+        fail(lastErr || `FFmpeg thoát với mã ${code}`);
       }
     });
 

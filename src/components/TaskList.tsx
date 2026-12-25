@@ -99,7 +99,8 @@ export const TaskList: React.FC<TaskListProps> = ({
         ) : (
           tasks.map((task) => {
             const isActive = task.status === 'active';
-            const isPaused = task.status === 'paused' || task.status === 'waiting';
+            const isWaiting = task.status === 'waiting';
+            const isPaused = task.status === 'paused';
             const isComplete = task.status === 'complete';
             const isError = task.status === 'error';
 
@@ -152,7 +153,7 @@ export const TaskList: React.FC<TaskListProps> = ({
 
                       {/* Action Buttons */}
                       <div className="flex items-center gap-1 shrink-0">
-                        {isActive && task.engine === 'aria2' && (
+                        {(isActive || isWaiting) && (
                           <button
                             onClick={() => window.mazgeter?.pauseTask(task.id, task.engine)}
                             className="p-1.5 rounded-lg text-slate-400 hover:text-amber-300 hover:bg-amber-500/10 cursor-pointer"
@@ -161,7 +162,7 @@ export const TaskList: React.FC<TaskListProps> = ({
                             <Pause className="w-4 h-4" />
                           </button>
                         )}
-                        {isPaused && task.engine === 'aria2' && (
+                        {isPaused && (
                           <button
                             onClick={() => window.mazgeter?.resumeTask(task.id, task.engine)}
                             className="p-1.5 rounded-lg text-slate-400 hover:text-emerald-300 hover:bg-emerald-500/10 cursor-pointer"
@@ -222,7 +223,9 @@ export const TaskList: React.FC<TaskListProps> = ({
                             ? `${formatBytes(task.completedLength)} / ${formatBytes(task.totalLength)}`
                             : isComplete
                             ? 'Đã lưu'
-                            : 'Đang lấy dung lượng...'}
+                            : isActive
+                            ? 'Đang lấy dung lượng...'
+                            : '--'}
                         </span>
                         <span className="font-semibold text-slate-300">
                           {task.progress.toFixed(1)}%
@@ -241,6 +244,8 @@ export const TaskList: React.FC<TaskListProps> = ({
                             <span className="text-slate-400">ETA: {task.eta}</span>
                           </>
                         )}
+                        {isPaused && <span className="text-amber-300">Tạm dừng</span>}
+                        {isWaiting && <span>Đang chờ tới lượt</span>}
                         {isComplete && (
                           <span className="flex items-center gap-1 text-emerald-400 font-medium">
                             <CheckCircle2 className="w-3.5 h-3.5" />

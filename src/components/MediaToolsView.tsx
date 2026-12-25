@@ -11,6 +11,7 @@ import {
   Scissors,
 } from 'lucide-react';
 import { MediaToolProgress } from '../types';
+import { formatPreciseTime } from './TimelineTrimmer';
 
 interface MediaToolsViewProps {
   sidebarOpen: boolean;
@@ -25,7 +26,8 @@ export const MediaToolsView: React.FC<MediaToolsViewProps> = ({
   const [action, setAction] = useState<'convert' | 'extract-audio' | 'trim'>('convert');
   const [targetFormat, setTargetFormat] = useState<'mp4' | 'mp3' | 'mkv' | 'webm' | 'wav' | 'm4a'>('mp4');
   const [trimStart, setTrimStart] = useState('00:00:00');
-  const [trimEnd, setTrimEnd] = useState('00:01:00');
+  const [trimEnd, setTrimEnd] = useState('');
+  const [trimMode, setTrimMode] = useState<'nhanh' | 'chinh_xac'>('chinh_xac');
   const [audioBitrate, setAudioBitrate] = useState('192');
   const [progress, setProgress] = useState<MediaToolProgress | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -48,8 +50,18 @@ export const MediaToolsView: React.FC<MediaToolsViewProps> = ({
       setInputPath(file);
       setError(null);
       setProgress(null);
+      // Mặc định lấy trọn file, người dùng thu hẹp lại sau
+      setTrimStart('00:00:00');
+      setTrimEnd('');
+      const duration = await window.mazgeter?.probeMedia(file);
+      if (duration) setTrimEnd(formatPreciseTime(duration));
     }
   };
+
+  // Cắt nhanh chỉ sao chép luồng, nên định dạng ra phải giữ được luồng gốc
+  const inputExt = inputPath.split('.').pop()?.toLowerCase() ?? '';
+  const canCopy =
+    targetFormat === 'mkv' || (['mp4', 'webm'].includes(targetFormat) && inputExt === targetFormat);
 
   const handleRun = async () => {
     if (!inputPath) {
@@ -64,6 +76,7 @@ export const MediaToolsView: React.FC<MediaToolsViewProps> = ({
         targetFormat,
         trimStart: action === 'trim' ? trimStart : undefined,
         trimEnd: action === 'trim' ? trimEnd : undefined,
+        trimMode: canCopy ? trimMode : 'chinh_xac',
         audioBitrate,
       });
     } catch (err: unknown) {
@@ -203,35 +216,45 @@ export const MediaToolsView: React.FC<MediaToolsViewProps> = ({
                   <option value="128">128 kbps</option>
                 </select>
               </div>
-            ) : action === 'trim' ? (
-              <div className="grid grid-cols-2 gap-2">
-                <div>
-                  <label className="text-xs font-medium text-slate-300 block mb-1.5">
-                    Bắt đầu
-                  </label>
-                  <input
-                    type="text"
-                    value={trimStart}
-                    onChange={(e) => setTrimStart(e.target.value)}
-                    className="w-full bg-[#0b0e14] border border-white/[0.08] rounded-xl px-3 py-2.5 text-xs text-white font-mono outline-none"
-                  />
-                </div>
-                <div>
-                  <label className="text-xs font-medium text-slate-300 block mb-1.5">
-                    Kết thúc
-                  </label>
-                  <input
-                    type="text"
-                    value={trimEnd}
-                    onChange={(e) => setTrimEnd(e.target.value)}
-                    className="w-full bg-[#0b0e14] border border-white/[0.08] rounded-xl px-3 py-2.5 text-xs text-white font-mono outline-none"
-                  />
-                </div>
-              </div>
             ) : (
               <div />
             )}
           </div>
+
+          {action === 'trim' && (
+            <div className="grid grid-cols-3 gap-4">
+              {[
+                { label: 'Bắt đầu', value: trimStart, set: setTrimStart },
+                { label: 'Kết thúc', value: trimEnd, set: setTrimEnd },
+              ].map((field) => (
+                <div key={field.label}>
+                  <label className="text-xs font-medium text-slate-300 block mb-1.5">
+                    {field.label}
+                  </label>
+                  <input
+                    type="text"
+                    value={field.value}
+                    onChange={(e) => field.set(e.target.value)}
+                    placeholder="00:00:00"
+                    className="w-full bg-[#0b0e14] border border-white/[0.08] rounded-xl px-3 py-2.5 text-xs text-white font-mono outline-none"
+                  />
+                </div>
+              ))}
+              {canCopy && (
+                <div>
+                  <label className="text-xs font-medium text-slate-300 block mb-1.5">Kiểu cắt</label>
+                  <select
+                    value={trimMode}
+                    onChange={(e) => setTrimMode(e.target.value as typeof trimMode)}
+                    className="w-full bg-[#0b0e14] border border-white/[0.08] rounded-xl px-3 py-2.5 text-xs text-white outline-none"
+                  >
+                    <option value="chinh_xac">Chính xác (chậm hơn)</option>
+                    <option value="nhanh">Nhanh (có thể lệch vài giây)</option>
+                  </select>
+                </div>
+              )}
+            </div>
+          )}
 
           {error && (
             <div className="p-3 rounded-xl bg-rose-500/10 border border-rose-500/25 text-xs text-rose-300">
